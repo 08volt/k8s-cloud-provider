@@ -18,6 +18,8 @@ package cloud
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"time"
 )
 
@@ -49,6 +51,13 @@ type acceptor interface {
 	Accept()
 }
 
+// waiter is an optional interface implemented by rate limiters (such as
+// flowcontrol.RateLimiter) that support context-aware waiting and cancel
+// token reservations when ctx is done.
+type waiter interface {
+	Wait(ctx context.Context) error
+}
+
 // AcceptRateLimiter wraps an Acceptor with RateLimiter parameters.
 type AcceptRateLimiter struct {
 	// Acceptor is the underlying rate limiter.
@@ -56,7 +65,30 @@ type AcceptRateLimiter struct {
 }
 
 // Accept wraps an Acceptor and blocks on Accept or context.Done(). Key is ignored.
+// If Acceptor also implements Wait(context.Context) error, Accept delegates to it
+// directly to avoid leaking goroutines and token reservations when ctx is done.
+//
+// Wait may reject a call immediately when it cannot be admitted before ctx's
+// deadline (for example, rate.Limiter returns "would exceed context deadline").
+// Accept reports that rejection as wrapping context.DeadlineExceeded, the same
+// error callers got when the context expired while waiting, so errors.Is checks
+// on context errors keep working.
 func (rl *AcceptRateLimiter) Accept(ctx context.Context, _ *RateLimitKey) error {
+	if w, ok := rl.Acceptor.(waiter); ok {
+		err := w.Wait(ctx)
+		if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		if _, hasDeadline := ctx.Deadline(); hasDeadline {
+			return fmt.Errorf("%w: %w", context.DeadlineExceeded, err)
+		}
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+	}
 	ch := make(chan struct{})
 	go func() {
 		rl.Acceptor.Accept()

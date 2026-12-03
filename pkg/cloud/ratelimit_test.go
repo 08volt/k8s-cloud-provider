@@ -18,6 +18,7 @@ package cloud
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 )
@@ -26,6 +27,21 @@ type FakeAcceptor struct{ accept func() }
 
 func (f *FakeAcceptor) Accept() {
 	f.accept()
+}
+
+type fakeWaiterAcceptor struct {
+	acceptCalled bool
+	waitCalled   bool
+	wait         func(ctx context.Context) error
+}
+
+func (f *fakeWaiterAcceptor) Accept() {
+	f.acceptCalled = true
+}
+
+func (f *fakeWaiterAcceptor) Wait(ctx context.Context) error {
+	f.waitCalled = true
+	return f.wait(ctx)
 }
 
 func TestAcceptRateLimiter(t *testing.T) {
@@ -48,6 +64,121 @@ func TestAcceptRateLimiter(t *testing.T) {
 	err = arl.Accept(ctxCancelled, nil)
 	if err != ctxCancelled.Err() {
 		t.Errorf("AcceptRateLimiter.Accept() = %v, want %v", err, ctxCancelled.Err())
+	}
+}
+
+func TestAcceptRateLimiterUsesWait(t *testing.T) {
+	t.Parallel()
+
+	wantErr := errors.New("rate: Wait(n=1) would exceed context deadline")
+	tests := []struct {
+		name    string
+		wait    func(ctx context.Context) error
+		wantErr error
+	}{
+		{
+			name:    "succeeds via Wait",
+			wait:    func(context.Context) error { return nil },
+			wantErr: nil,
+		},
+		{
+			name:    "propagates Wait error",
+			wait:    func(context.Context) error { return wantErr },
+			wantErr: wantErr,
+		},
+		{
+			name:    "propagates context deadline exceeded",
+			wait:    func(context.Context) error { return context.DeadlineExceeded },
+			wantErr: context.DeadlineExceeded,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fw := &fakeWaiterAcceptor{wait: tc.wait}
+			arl := &AcceptRateLimiter{Acceptor: fw}
+
+			err := arl.Accept(context.Background(), nil)
+			if !errors.Is(err, tc.wantErr) {
+				t.Errorf("AcceptRateLimiter.Accept() = %v, want %v", err, tc.wantErr)
+			}
+			if !fw.waitCalled {
+				t.Error("Wait() was not called")
+			}
+			if fw.acceptCalled {
+				t.Error("Accept() was called, want Wait() only")
+			}
+		})
+	}
+}
+
+func TestAcceptRateLimiterWaitErrorWithDeadline(t *testing.T) {
+	t.Parallel()
+
+	// rate.Limiter.Wait returns this as a plain error when the call cannot be
+	// admitted before the context deadline.
+	rejectErr := errors.New("rate: Wait(n=1) would exceed context deadline")
+	tests := []struct {
+		name        string
+		waitErr     error
+		hasDeadline bool
+		wantIs      []error
+		wantNotIs   []error
+	}{
+		{
+			name:        "rejection before deadline wraps DeadlineExceeded",
+			waitErr:     rejectErr,
+			hasDeadline: true,
+			wantIs:      []error{context.DeadlineExceeded, rejectErr},
+		},
+		{
+			name:        "rejection without deadline is returned unchanged",
+			waitErr:     rejectErr,
+			hasDeadline: false,
+			wantIs:      []error{rejectErr},
+			wantNotIs:   []error{context.DeadlineExceeded},
+		},
+		{
+			name:        "DeadlineExceeded is returned unchanged",
+			waitErr:     context.DeadlineExceeded,
+			hasDeadline: true,
+			wantIs:      []error{context.DeadlineExceeded},
+		},
+		{
+			name:        "Canceled is not turned into DeadlineExceeded",
+			waitErr:     context.Canceled,
+			hasDeadline: true,
+			wantIs:      []error{context.Canceled},
+			wantNotIs:   []error{context.DeadlineExceeded},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			if tc.hasDeadline {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, time.Hour)
+				defer cancel()
+			}
+			arl := &AcceptRateLimiter{Acceptor: &fakeWaiterAcceptor{
+				wait: func(context.Context) error { return tc.waitErr },
+			}}
+
+			err := arl.Accept(ctx, nil)
+			for _, want := range tc.wantIs {
+				if !errors.Is(err, want) {
+					t.Errorf("AcceptRateLimiter.Accept() = %v, want errors.Is(err, %v)", err, want)
+				}
+			}
+			for _, notWant := range tc.wantNotIs {
+				if errors.Is(err, notWant) {
+					t.Errorf("AcceptRateLimiter.Accept() = %v, want !errors.Is(err, %v)", err, notWant)
+				}
+			}
+		})
 	}
 }
 
